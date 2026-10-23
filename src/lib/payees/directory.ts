@@ -26,7 +26,7 @@ import { normalizeDbRows } from "@/lib/db-utils";
 import { encryptField, tryDecryptField } from "@/lib/crypto/envelope";
 import { normalizeForMatch } from "@/lib/text-normalize";
 import { payeeMatchKey, PAYEE_TYPES, type PayeeType } from "./match-key";
-import { edrpouChecksumOk, ibanChecksumOk, parseIdentifierQuery, rnokppChecksumOk } from "./requisites";
+import { edrpouChecksumOk, FULL_CARD_REFUSAL, ibanChecksumOk, identifierQueryRefusal, isFullCardNumber, parseIdentifierQuery, rnokppChecksumOk } from "./requisites";
 import type { PayeeExecutor } from "./scan";
 
 export const ALIAS_MODES = ["exact", "contains", "regex"] as const;
@@ -61,6 +61,8 @@ export type PayeeEntity = {
   logo: string | null;
   /** P6 (B26): `payee_merchant_types.id`, or null = no type. */
   merchantTypeId: number | null;
+  /** P6.2 (83): when a person marked the entry as checked ("Перевірити" list); null / absent = not checked. */
+  reviewedAt?: string | null;
   createdAt: string | null;
   updatedAt: string | null;
   aliases: PayeeAlias[];
@@ -97,7 +99,7 @@ const iso = (v: unknown) => (v == null ? null : v instanceof Date ? v.toISOStrin
 export async function loadDirectory(executor: PayeeExecutor, userId: string, dek: Buffer | null): Promise<PayeeEntity[]> {
   const ents = normalizeDbRows<Record<string, unknown>>(
     await executor.execute(sql`
-      SELECT id, name, type, note, default_category_id, website, logo, merchant_type_id, created_at, updated_at
+      SELECT id, name, type, note, default_category_id, website, logo, merchant_type_id, reviewed_at, created_at, updated_at
       FROM payee_entities WHERE user_id = ${userId} ORDER BY id`),
   );
   const byId = new Map<number, PayeeEntity>();
@@ -112,6 +114,7 @@ export async function loadDirectory(executor: PayeeExecutor, userId: string, dek
       website: dec(dek, r.website),
       logo: dec(dek, r.logo),
       merchantTypeId: r.merchant_type_id == null ? null : Number(r.merchant_type_id),
+      reviewedAt: iso(r.reviewed_at),
       createdAt: iso(r.created_at),
       updatedAt: iso(r.updated_at),
       aliases: [],
@@ -230,12 +233,14 @@ export function buildPayeeMatcher(entities: PayeeEntity[], onlyIds?: ReadonlySet
 // ─── identifiers ────────────────────────────────────────────────────────────
 
 /**
- * Validate and normalize an identifier value. A full card number is cut to
- * its last 4 digits here — the full number is never stored.
+ * Validate and normalize an identifier value. A card is its last 4 digits or
+ * a mask; a full card number is refused (P6.2) — never cut down, never stored.
  */
 export function normalizeIdentifier(kind: IdentifierKind, raw: string): string {
   const v = raw.trim();
   if (kind === "card_last4") {
+    // P6.2: a full card number is refused, never cut down to its last 4 digits.
+    if (isFullCardNumber(v, { strict: true })) throw new PayeeDirectoryError(FULL_CARD_REFUSAL);
     const digits = v.replace(/\D/g, "");
     if (digits.length < 4) throw new PayeeDirectoryError("A card identifier needs at least the last 4 digits.");
     return digits.slice(-4);
@@ -307,7 +312,8 @@ export function maskIdentifier(kind: IdentifierKind, value: string): string {
  * one, and never use a card match for automatic renames.
  */
 export function findByIdentifier(entities: PayeeEntity[], raw: string): PayeeEntity[] {
-  // A card in any written form (`5168 **** 1234`, `*1234`, a full number) → its last 4 digits.
+  // A card as a mask (`5168 **** 1234`, `*1234`) or its last 4 digits; a full card number finds nothing (P6.2).
+  if (identifierQueryRefusal(raw)) return [];
   const parsed = parseIdentifierQuery(raw);
   if (parsed?.kind === "card_last4") return entities.filter((e) => e.identifiers.some((i) => i.kind === "card_last4" && i.value === parsed.value));
   const q = raw.replace(/\s+/g, "").toUpperCase();
@@ -417,7 +423,7 @@ export async function updateEntityRow(
   userId: string,
   dek: Buffer,
   id: number,
-  patch: { name?: string; type?: PayeeType; note?: string | null; defaultCategoryId?: number | null; website?: string | null; logo?: string | null; merchantTypeId?: number | null },
+  patch: { name?: string; type?: PayeeType; note?: string | null; defaultCategoryId?: number | null; website?: string | null; logo?: string | null; merchantTypeId?: number | null; reviewed?: boolean },
 ): Promise<void> {
   const sets = [];
   if (patch.name !== undefined) sets.push(sql`name = ${enc(dek, patch.name)}`);
@@ -427,6 +433,7 @@ export async function updateEntityRow(
   if (patch.website !== undefined) sets.push(sql`website = ${patch.website ? enc(dek, patch.website) : null}`);
   if (patch.logo !== undefined) sets.push(sql`logo = ${patch.logo ? enc(dek, patch.logo) : null}`);
   if (patch.merchantTypeId !== undefined) sets.push(sql`merchant_type_id = ${patch.merchantTypeId}`);
+  if (patch.reviewed !== undefined) sets.push(patch.reviewed ? sql`reviewed_at = NOW()` : sql`reviewed_at = NULL`);
   if (!sets.length) return;
   sets.push(sql`updated_at = NOW()`);
   await executor.execute(sql`UPDATE payee_entities SET ${sql.join(sets, sql`, `)} WHERE id = ${id} AND user_id = ${userId}`);
